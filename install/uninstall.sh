@@ -47,9 +47,14 @@ if [[ ! "$confirm" =~ ^[yY]$ ]]; then
 fi
 
 # Remove cron job
-if crontab -l 2>/dev/null | grep -qF "$SSL_CRON_MARKER"; then
+if command -v crontab >/dev/null 2>&1 && crontab -l 2>/dev/null | grep -qF "$SSL_CRON_MARKER"; then
     info "正在删除自动续期 cron 任务..."
-    crontab -l 2>/dev/null | grep -vF "$SSL_CRON_MARKER" | crontab -
+    remaining_cron="$(crontab -l 2>/dev/null | grep -vF "$SSL_CRON_MARKER" || true)"
+    if [[ -n "$remaining_cron" ]]; then
+        printf '%s\n' "$remaining_cron" | crontab -
+    else
+        crontab -r 2>/dev/null || printf '' | crontab -
+    fi
     info "cron 任务已删除。"
 fi
 

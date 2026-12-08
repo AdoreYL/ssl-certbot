@@ -278,12 +278,15 @@ ssl_cf_bind_domain() {
     [[ ! -e "$file" && ! -L "$file" ]] || {
         ssl_cf_private_file "$file" || return 1
         # An existing config file that still describes HTTP-01 must not be
-        # converted by binding; the domain has no DNS-01 acme state yet.
-        [[ "$(ssl_validation_method "$domain")" == dns ]] || return 1
-        existing=$(ssl_cf_account_for_domain "$domain") || return 1
-        # Switching to a different account is only allowed through an explicit
-        # rebind (force), never by re-running the apply command.
-        [[ "$force" == force || -z "$existing" || "$existing" == "$id" ]] || return 1
+        # converted implicitly; only an explicit confirmed switch ("switch")
+        # after DNS-01 issuance succeeded is allowed to replace it.
+        if [[ "$force" != switch ]]; then
+            [[ "$(ssl_validation_method "$domain")" == dns ]] || return 1
+            existing=$(ssl_cf_account_for_domain "$domain") || return 1
+            # Switching to a different account is only allowed through an explicit
+            # rebind (force), never by re-running the apply command.
+            [[ "$force" == force || -z "$existing" || "$existing" == "$id" ]] || return 1
+        fi
     }
     ssl_cf_write "$file" "$(printf 'SSL_CERTBOT_METHOD=dns\nSSL_CERTBOT_CF_ACCOUNT=%s' "$id")"
 }

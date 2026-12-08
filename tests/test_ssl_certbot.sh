@@ -653,8 +653,10 @@ test_preflight_does_not_stop_when_any_listener_is_unmanaged() {
         source "$PROJECT_ROOT/src/port_service.sh"
         ssl_detect_port_listeners() {
             case "$1" in
-                80) printf '%s\n' '101 nginx 80 tcp' ;;
-                443) printf '%s\n' '202 unknown 443 tcp' ;;
+                80)
+                    printf '%s\n' '101 nginx 80 tcp'
+                    printf '%s\n' '202 unknown 80 tcp'
+                    ;;
             esac
         }
         ssl_identify_service() {
@@ -663,12 +665,168 @@ test_preflight_does_not_stop_when_any_listener_is_unmanaged() {
         ssl_stop_service() { : > "$stopped_marker"; }
         ssl_pause_port_services
     ); then
-        fail "存在未知监听进程时预检不停止任何服务"
+        fail "80 端口存在未知监听进程时预检不停止任何服务"
     elif [[ ! -e "$stopped_marker" ]]; then
-        pass "存在未知监听进程时预检不停止任何服务"
+        pass "80 端口存在未知监听进程时预检不停止任何服务"
     else
-        fail "存在未知监听进程时预检不停止任何服务"
+        fail "80 端口存在未知监听进程时预检不停止任何服务"
     fi
+}
+
+test_preflight_ignores_port_443_listeners() {
+    local case_dir="$TEST_TMP/preflight-443"
+    local stopped_marker="$case_dir/stopped"
+    mkdir -p "$case_dir/state"
+
+    if (
+        SSL_STATE_DIR="$case_dir/state"
+        SSL_INIT="systemd"
+        ssl_log() { :; }
+        source "$PROJECT_ROOT/src/port_service.sh"
+        ssl_detect_port_listeners() {
+            case "$1" in
+                80) return 0 ;;
+                443) printf '%s\n' '1150 xray-linux-amd6 443 tcp' ;;
+            esac
+        }
+        ssl_stop_service() { : > "$stopped_marker"; }
+        ssl_pause_port_services
+    ); then
+        if [[ ! -e "$stopped_marker" ]]; then
+            pass "80 端口空闲时忽略 443 端口的 xray 等进程且不停止任何服务"
+        else
+            fail "80 端口空闲时忽略 443 端口的 xray 等进程且不停止任何服务"
+        fi
+    else
+        fail "80 端口空闲时 443 占用不应阻断 HTTP-01 预检"
+    fi
+}
+
+test_openrc_supported_listener_identification() {
+    local nginx_id stopped_id unknown_id
+
+    nginx_id=$( (
+        SSL_INIT="openrc"
+        SSL_SUPPORTED_LISTENER_PROCESSES=("nginx" "caddy")
+        source "$PROJECT_ROOT/src/port_service.sh"
+        rc-service() { [[ "$1" == "nginx" && "$2" == "status" ]]; }
+        ssl_identify_service 300 nginx
+    ) )
+    stopped_id=$( (
+        SSL_INIT="openrc"
+        SSL_SUPPORTED_LISTENER_PROCESSES=("nginx" "caddy")
+        source "$PROJECT_ROOT/src/port_service.sh"
+        rc-service() { return 1; }
+        ssl_identify_service 301 caddy
+    ) )
+    unknown_id=$( (
+        SSL_INIT="openrc"
+        SSL_SUPPORTED_LISTENER_PROCESSES=("nginx" "caddy")
+        source "$PROJECT_ROOT/src/port_service.sh"
+        rc-service() { return 0; }
+        ssl_identify_service 302 xray
+    ) )
+
+    if [[ "$nginx_id" == "openrc:nginx" && -z "$stopped_id" && -z "$unknown_id" ]]; then
+        pass "Alpine OpenRC 仅识别运行中的受支持 Web 服务"
+    else
+        fail "Alpine OpenRC 仅识别运行中的受支持 Web 服务"
+    fi
+}
+
+test_http_to_dns_explicit_switch_and_guard() {
+    local root="$TEST_TMP/http-to-dns" output
+    mkdir -p "$root/config" "$root/live/web.example.com"
+    printf 'SSL_CERTBOT_NETWORK_MODE=ipv4\n' > "$root/config/web.example.com.conf"
+    printf 'old-cert\n' > "$root/live/web.example.com/fullchain.pem"
+    printf 'old-key\n' > "$root/live/web.example.com/privkey.pem"
+
+    if output=$(
+        exec 2>&1
+        SSL_CERTBOT_CONFIG_DIR="$root/config"
+        SSL_CERT_BASE="$root/live"
+        SSL_CERTBOT_NO_MAIN=1
+        source "$PROJECT_ROOT/src/ssl-certbot.sh" >/dev/null 2>&1
+        trap - EXIT INT TERM HUP
+        ssl_cf_add_account primary 'tok.switch123' >/dev/null || exit 1
+        # Non-interactive switch must still be rejected with clear guidance.
+        if ssl_cmd_apply web.example.com dns 1 < /dev/null; then
+            echo "BAD: non-interactive switch allowed" >&2
+            exit 1
+        fi
+        # Implicit bind must refuse converting HTTP config; explicit "switch" converts it.
+        ! ssl_cf_bind_domain web.example.com 1 || exit 1
+        ssl_cf_bind_domain web.example.com 1 switch || exit 1
+        [[ "$(ssl_validation_method web.example.com)" == "dns" ]] || exit 1
+        [[ "$(ssl_cf_account_for_domain web.example.com)" == "1" ]] || exit 1
+    ); then
+        assert_contains "$output" "w ssl remove web.example.com" "非交互拒绝 HTTP 切 DNS 时给出明确操作提示"
+        assert_not_contains "$output" "tok.switch123" "HTTP 切 DNS 流程不泄漏 Token"
+    else
+        fail "HTTP-01 到 DNS-01 的显式切换与非交互保护"
+    fi
+}
+
+test_directory_lock_fallback_without_flock() {
+    local case_dir="$TEST_TMP/dir-lock"
+    mkdir -p "$case_dir"
+
+    if (
+        SSL_LOCK_FILE="$case_dir/test.lock"
+        source "$PROJECT_ROOT/src/common.sh"
+        ssl_log() { :; }
+        # Hide flock via shell wrapper to exercise directory-lock fallback.
+        command() {
+            if [[ "${1:-}" == "-v" && "${2:-}" == "flock" ]]; then
+                return 1
+            fi
+            builtin command "$@"
+        }
+        # Plant a stale lock directory owned by a non-existent PID.
+        mkdir -p "${SSL_LOCK_FILE}.d"
+        printf '999999\n' > "${SSL_LOCK_FILE}.d/pid"
+        ssl_acquire_lock
+        [[ -d "${SSL_LOCK_FILE}.d" ]] || exit 1
+        ssl_release_lock
+        [[ ! -e "${SSL_LOCK_FILE}.d" ]] || exit 1
+    ); then
+        pass "缺少 flock 时自动回退目录锁并可清理残留僵死锁"
+    else
+        fail "缺少 flock 时自动回退目录锁并可清理残留僵死锁"
+    fi
+}
+
+test_log_auto_trim_and_uninstaller_empty_cron_guard() {
+    local case_dir="$TEST_TMP/log-trim"
+    local log_file="$case_dir/ssl-certbot.log"
+    local uninstaller ssl_script lines
+    mkdir -p "$case_dir"
+
+    for i in $(seq 1 40); do
+        printf 'log-line-%02d-padding-padding-padding\n' "$i" >> "$log_file"
+    done
+
+    if (
+        SSL_LOG_PRIMARY="$log_file"
+        SSL_LOG_MAX_BYTES=200
+        SSL_LOG_KEEP_LINES=10
+        source "$PROJECT_ROOT/src/common.sh"
+        ssl_init_log
+    ); then
+        lines=$(wc -l < "$log_file" | tr -d ' ')
+        if [[ "$lines" -eq 10 ]] && grep -q 'log-line-40' "$log_file"; then
+            pass "日志文件超限时自动裁剪并保留最新记录"
+        else
+            fail "日志文件超限时自动裁剪并保留最新记录"
+        fi
+    else
+        fail "日志文件超限时自动裁剪并保留最新记录"
+    fi
+
+    uninstaller=$(<"$PROJECT_ROOT/install/uninstall.sh")
+    ssl_script=$(<"$PROJECT_ROOT/src/ssl-certbot.sh")
+    assert_contains "$uninstaller" 'remaining_cron="$(crontab -l 2>/dev/null | grep -vF "$SSL_CRON_MARKER" || true)"' "卸载器安全处理仅含本工具的 crontab 避免 set -e 中断"
+    assert_contains "$ssl_script" 'if [[ "$subcmd" == "help" || "$subcmd" == "--help" || "$subcmd" == "-h" ]]; then' "help 子命令免除 root 与依赖检测开销"
 }
 
 test_renew_skip_does_not_pause_services() {
@@ -1852,6 +2010,11 @@ test_supported_listener_uses_its_actual_systemd_unit
 test_unsupported_listener_is_not_matched_to_a_systemd_unit
 test_process_name_without_verified_unit_is_unmanaged
 test_preflight_does_not_stop_when_any_listener_is_unmanaged
+test_preflight_ignores_port_443_listeners
+test_openrc_supported_listener_identification
+test_http_to_dns_explicit_switch_and_guard
+test_directory_lock_fallback_without_flock
+test_log_auto_trim_and_uninstaller_empty_cron_guard
 test_renew_skip_does_not_pause_services
 test_renew_failure_returns_nonzero
 test_remote_installer_is_independent_bootstrap

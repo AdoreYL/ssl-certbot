@@ -63,7 +63,7 @@ ssl_interactive_menu() {
             echo "  - Cloudflare DNS-01 不需要开放 80 端口，也不暂停任何服务，可用于未备案主机和通配符域名"
             echo "  - IPv4 校验 A 记录，IPv6 校验 AAAA 记录，双栈模式两者都校验"
             echo "  - 通配符证书（*.example.com）只能使用 Cloudflare DNS-01"
-            echo "  - 工具只会暂停实际占用 80 或 443 端口、且能够确认管理方式的服务"
+            echo "  - 工具只会暂停实际占用 80 端口、且能够确认管理方式的服务（不触碰仅占 443 端口的服务）"
             echo "  - 无法确认来源的进程不会被强制停止"
             echo "  - 证书申请完成后，工具会恢复本次暂停的服务"
             echo "  - 工具只申请、续期和保存证书，不自动重载 Nginx、Caddy、x-ui 或 3x-ui"
@@ -378,7 +378,23 @@ ssl_cmd_apply() {
         return 1
     fi
     if [[ "$requested_mode" == dns ]]; then
-        [[ "$existing" != http || ! -f "$(ssl_network_mode_file "$domain")" ]] || { ssl_log ERROR '已有 HTTP 证书，不允许静默切换方式。'; return 1; }
+        local switch_mode=""
+        if [[ "$existing" == http && -f "$(ssl_network_mode_file "$domain")" ]]; then
+            if [[ ! -t 0 ]]; then
+                ssl_log ERROR "已有 HTTP 证书，不允许静默切换方式；请在交互菜单中确认切换，或先执行 w ssl remove $domain 后重新申请。"
+                return 1
+            fi
+            echo ""
+            echo "${C_YELLOW}${C_BOLD}提示：${C_RESET} $domain 当前使用 HTTP-01 验证。"
+            echo "  切换到 Cloudflare DNS-01 将使用指定账号重新签发证书并替换验证方式；若签发失败，原有证书与配置将保持不变。"
+            local switch_confirm=""
+            read -rp "  确认从 HTTP-01 切换到 Cloudflare DNS-01 吗？输入 yes 确认：" switch_confirm || return 1
+            if [[ "$switch_confirm" != "yes" ]]; then
+                ssl_log INFO "已取消切换验证方式。"
+                return 1
+            fi
+            switch_mode="switch"
+        fi
         if [[ -z "$account_id" && -t 0 ]]; then
             ssl_cf_list_accounts
             read -rp '  请输入 Cloudflare 账号编号：' account_id
@@ -391,7 +407,11 @@ ssl_cmd_apply() {
         # 80/443 listeners.
         ssl_ensure_acme
         ssl_acquire_lock
-        ssl_issue_dns_cert "$domain" "$account_id" || return 1
+        ssl_issue_dns_cert "$domain" "$account_id" "$switch_mode" || return 1
+        if [[ "$switch_mode" == "switch" && -x "$SSL_ACME_HOME/acme.sh" ]]; then
+            "$SSL_ACME_HOME/acme.sh" --remove -d "$domain" >/dev/null 2>&1 || \
+                ssl_log WARN "已成功切换到 DNS-01，但未能清除旧的 HTTP-01 acme.sh 记录（不影响后续 DNS 续期）。"
+        fi
 
         local dns_cron_result=0
         ssl_install_cron_job || dns_cron_result=$?
@@ -442,9 +462,9 @@ ssl_cmd_apply() {
         return 1
     fi
 
-    # Pause services on 80/443
+    # Pause services on TCP 80
     echo ""
-    echo "${C_BOLD}正在检查 80 和 443 端口...${C_RESET}"
+    echo "${C_BOLD}正在检查 80 端口...${C_RESET}"
     if ! ssl_pause_port_services; then
         ssl_log ERROR "无法继续：未能安全释放所需端口。"
         return 1
@@ -645,7 +665,7 @@ ssl_cmd_help() {
     echo "    1. IPv4 校验 A 记录，IPv6 校验 AAAA 记录，双栈模式两者都校验"
     echo "    1b. Cloudflare DNS-01 只需 Zone 权限：无需开放 80 端口，不暂停服务，支持通配符"
     echo "    2. TCP 80 必须可访问，用于 HTTP-01 验证"
-    echo "    3. 仅暂停可确认管理方式且实际占用 80/443 的服务"
+    echo "    3. 仅暂停可确认管理方式且实际占用 80 端口的服务（不触碰 443 端口）"
     echo "    4. 完成后恢复本次暂停的服务"
     echo "    5. 通过 cron 自动续期"
     echo ""
@@ -657,8 +677,7 @@ ssl_cmd_help() {
     echo "    Debian 11/12/13, Ubuntu 20.04/22.04/24.04, Alpine 3.x"
     echo ""
     echo "  ${C_BOLD}说明：${C_RESET}"
-    echo "    - HTTP-01 验证必须使用 TCP 80"
-    echo "    - TCP 443 属于暂停/恢复范围，但验证本身不需要它"
+    echo "    - HTTP-01 验证仅使用 TCP 80，不暂停或阻断仅占用 TCP 443 的服务"
     echo "    - 无法确认来源的进程不会被强制停止"
     echo "    - 证书变更后不会自动重载服务"
     echo "    - 删除证书不会向证书颁发机构撤销已签发的证书"
@@ -869,15 +888,23 @@ ssl_check_dns() {
 
 # ── Main dispatch ───────────────────────────────────────────────────
 main() {
-    ssl_require_root
-    ssl_init_log
-    ssl_detect_os
-    ssl_ensure_deps
-    ssl_migrate_legacy_certificates
-
     # Parse subcommand (case-insensitive)
     local subcmd="${1:-}"
     subcmd=$(echo "$subcmd" | tr '[:upper:]' '[:lower:]')
+
+    if [[ "$subcmd" == "help" || "$subcmd" == "--help" || "$subcmd" == "-h" ]]; then
+        ssl_cmd_help
+        return 0
+    fi
+
+    ssl_require_root
+    ssl_init_log
+    ssl_detect_os
+    case "$subcmd" in
+        list|status|logs|log|uninstall|update) ;;
+        *) ssl_ensure_deps ;;
+    esac
+    ssl_migrate_legacy_certificates
 
     case "$subcmd" in
         ""|menu)

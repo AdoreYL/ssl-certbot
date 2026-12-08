@@ -38,9 +38,10 @@ ssl_is_port_free() {
 }
 
 # Process names alone are not reliable service ownership. A supported Web
-# listener must also have a cgroup-proven systemd unit before it is managed.
-# Docker listeners must map to a specific running Docker container.
-# Output: systemd:unit.service, docker:container-id:container-name,
+# listener must also have a cgroup-proven systemd unit or a verified running
+# OpenRC service before it is managed. Docker listeners must map to a specific
+# running Docker container.
+# Output: systemd:unit.service, openrc:service, docker:container-id:container-name,
 # docker-proxy:PID, or an empty string.
 ssl_is_supported_listener_process() {
     local pname="${1,,}"
@@ -48,6 +49,35 @@ ssl_is_supported_listener_process() {
 
     for supported in "${SSL_SUPPORTED_LISTENER_PROCESSES[@]}"; do
         [[ "$pname" == "$supported" ]] && return 0
+    done
+    return 1
+}
+
+# Map a supported listener process name to a verified running OpenRC service on
+# Alpine Linux. Only returns a service name when rc-service confirms it exists
+# and is currently started, avoiding false matches on manually launched daemons.
+ssl_identify_openrc_service() {
+    local pname="${1,,}"
+    local candidate
+    local -a candidates=()
+
+    case "$pname" in
+        nginx)     candidates=(nginx) ;;
+        openresty) candidates=(openresty nginx) ;;
+        caddy)     candidates=(caddy) ;;
+        apache2|httpd) candidates=(apache2 httpd) ;;
+        haproxy)   candidates=(haproxy) ;;
+        traefik)   candidates=(traefik) ;;
+        x-ui)      candidates=(x-ui) ;;
+        3x-ui)     candidates=(3x-ui x-ui) ;;
+        *)         return 1 ;;
+    esac
+
+    for candidate in "${candidates[@]}"; do
+        if rc-service "$candidate" status >/dev/null 2>&1; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
     done
     return 1
 }
@@ -83,6 +113,11 @@ ssl_identify_service() {
                 echo "systemd:$unit"
                 return 0
             fi
+        fi
+    elif [[ "$SSL_INIT" == "openrc" ]] && ssl_is_supported_listener_process "$pname"; then
+        if unit=$(ssl_identify_openrc_service "$pname"); then
+            echo "openrc:$unit"
+            return 0
         fi
     fi
 
@@ -186,51 +221,50 @@ ssl_report_unmanaged_listener() {
     ssl_log INFO "请手动停止该服务后重新执行，或将其配置为受支持的服务单元。"
 }
 
-# Build a complete pause plan before stopping anything. Every listener must be
-# a verified systemd unit, a Docker cgroup with a matching running container,
-# or an observed Docker bridge listener with a matching running container.
-# Otherwise no service is interrupted.
+# Build a complete pause plan before stopping anything. HTTP-01 standalone
+# validation only binds TCP 80; TCP 443 listeners (such as xray/sing-box) are
+# intentionally untouched so renewals never fail or interrupt 443-only services.
+# Every TCP 80 listener must be a verified systemd unit, OpenRC service, or
+# running Docker container; otherwise no service is interrupted.
 ssl_pause_port_services() {
     ssl_init_state
 
     local -a pause_plan=()
-    local port listeners pid pname lport proto service_id identifier
+    local port=80 listeners pid pname lport proto service_id identifier
     local has_unmanaged=0
 
-    for port in 80 443; do
-        listeners=$(ssl_detect_port_listeners "$port")
-        if [[ -z "$listeners" ]]; then
-            ssl_log INFO "端口 $port 空闲。"
-            continue
-        fi
+    listeners=$(ssl_detect_port_listeners "$port")
+    if [[ -z "$listeners" ]]; then
+        ssl_log INFO "端口 80 空闲，无需暂停服务。"
+        return 0
+    fi
 
-        while read -r pid pname lport proto; do
-            [[ -z "$pid" ]] && continue
-            service_id=$(ssl_identify_service "$pid" "$pname")
+    while read -r pid pname lport proto; do
+        [[ -z "$pid" ]] && continue
+        service_id=$(ssl_identify_service "$pid" "$pname")
 
-            if [[ "$service_id" == docker:* ]]; then
-                IFS=: read -r _ identifier pname <<< "$service_id"
-                pause_plan+=("docker:$identifier:$pname:$port")
-            elif [[ "$service_id" == docker-proxy:* ]]; then
-                local docker_containers
-                docker_containers=$(ssl_detect_docker_containers_for_port "$port")
-                if [[ -z "$docker_containers" ]]; then
-                    ssl_report_unmanaged_listener "$port" "$pid" "$pname"
-                    has_unmanaged=1
-                    continue
-                fi
-                while read -r identifier pname lport; do
-                    [[ -z "$identifier" ]] && continue
-                    pause_plan+=("docker:$identifier:$pname:$port")
-                done <<< "$docker_containers"
-            elif [[ "$service_id" == systemd:* ]]; then
-                pause_plan+=("$service_id:$port")
-            else
+        if [[ "$service_id" == docker:* ]]; then
+            IFS=: read -r _ identifier pname <<< "$service_id"
+            pause_plan+=("docker:$identifier:$pname:$port")
+        elif [[ "$service_id" == docker-proxy:* ]]; then
+            local docker_containers
+            docker_containers=$(ssl_detect_docker_containers_for_port "$port")
+            if [[ -z "$docker_containers" ]]; then
                 ssl_report_unmanaged_listener "$port" "$pid" "$pname"
                 has_unmanaged=1
+                continue
             fi
-        done <<< "$listeners"
-    done
+            while read -r identifier pname lport; do
+                [[ -z "$identifier" ]] && continue
+                pause_plan+=("docker:$identifier:$pname:$port")
+            done <<< "$docker_containers"
+        elif [[ "$service_id" == systemd:* || "$service_id" == openrc:* ]]; then
+            pause_plan+=("$service_id:$port")
+        else
+            ssl_report_unmanaged_listener "$port" "$pid" "$pname"
+            has_unmanaged=1
+        fi
+    done <<< "$listeners"
 
     if [[ "$has_unmanaged" -ne 0 ]]; then
         ssl_log ERROR "端口预检查失败：不会暂停任何服务。"
@@ -241,14 +275,14 @@ ssl_pause_port_services() {
     for entry in "${pause_plan[@]}"; do
         IFS=: read -r entry_type first second third <<< "$entry"
         case "$entry_type" in
-            systemd)
-                grep -qF "systemd:$first:" "$SSL_PAUSED_FILE" 2>/dev/null && continue
-                if ! ssl_stop_service systemd "$first"; then
+            systemd|openrc)
+                grep -qF "${entry_type}:${first}:" "$SSL_PAUSED_FILE" 2>/dev/null && continue
+                if ! ssl_stop_service "$entry_type" "$first"; then
                     ssl_log ERROR "停止服务失败：$first"
                     ssl_restore_services
                     return 1
                 fi
-                ssl_record_paused systemd "$first" "$second"
+                ssl_record_paused "$entry_type" "$first" "$second"
                 ;;
             docker)
                 grep -qF "docker:$first:" "$SSL_PAUSED_FILE" 2>/dev/null && continue
@@ -263,15 +297,13 @@ ssl_pause_port_services() {
     done
 
     sleep 1
-    for port in 80 443; do
-        if ! ssl_is_port_free "$port"; then
-            ssl_log ERROR "停止已识别服务后，端口 $port 仍被占用。"
-            ssl_restore_services
-            return 1
-        fi
-    done
+    if ! ssl_is_port_free 80; then
+        ssl_log ERROR "停止已识别服务后，端口 80 仍被占用。"
+        ssl_restore_services
+        return 1
+    fi
 
-    ssl_log INFO "端口 80 和 443 已释放。"
+    ssl_log INFO "端口 80 已释放。"
     return 0
 }
 

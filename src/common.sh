@@ -36,6 +36,25 @@ fi
 
 # ── Logging ─────────────────────────────────────────────────────────
 _ssl_log_file=""
+readonly SSL_LOG_MAX_BYTES="${SSL_LOG_MAX_BYTES:-2097152}"
+readonly SSL_LOG_KEEP_LINES="${SSL_LOG_KEEP_LINES:-1000}"
+
+ssl_trim_log_if_needed() {
+    local log_file="$1" size tmp
+    [[ -f "$log_file" && ! -L "$log_file" ]] || return 0
+    size=$(wc -c < "$log_file" 2>/dev/null | tr -d ' ' || echo 0)
+    if [[ "$size" =~ ^[0-9]+$ && "$size" -gt "$SSL_LOG_MAX_BYTES" ]]; then
+        tmp=$(mktemp "${log_file}.tmp.XXXXXX" 2>/dev/null || true)
+        if [[ -n "$tmp" ]]; then
+            if tail -n "$SSL_LOG_KEEP_LINES" "$log_file" > "$tmp" 2>/dev/null; then
+                chmod 600 "$tmp" 2>/dev/null || true
+                mv -f "$tmp" "$log_file" 2>/dev/null || rm -f "$tmp"
+            else
+                rm -f "$tmp"
+            fi
+        fi
+    fi
+}
 
 ssl_init_log() {
     if [[ -w "$(dirname "$SSL_LOG_PRIMARY")" ]]; then
@@ -44,6 +63,7 @@ ssl_init_log() {
         mkdir -p "$(dirname "$SSL_LOG_FALLBACK")"
         _ssl_log_file="$SSL_LOG_FALLBACK"
     fi
+    ssl_trim_log_if_needed "$_ssl_log_file"
 }
 
 ssl_log() {
@@ -416,20 +436,48 @@ ssl_migrate_legacy_certificates() {
 
 # ── Concurrency lock ───────────────────────────────────────────────
 SSL_LOCK_FD=""
+SSL_LOCK_DIR=""
 
 ssl_acquire_lock() {
     mkdir -p "$(dirname "$SSL_LOCK_FILE")"
-    exec 9>"$SSL_LOCK_FILE"
-    SSL_LOCK_FD=9
-    if ! flock -n 9; then
-        ssl_die "已有 ssl-certbot 进程正在运行。如确认不是，请删除 $SSL_LOCK_FILE 后重试。"
+
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$SSL_LOCK_FILE"
+        SSL_LOCK_FD=9
+        if ! flock -n 9; then
+            ssl_die "已有 ssl-certbot 进程正在运行。如确认不是，请删除 $SSL_LOCK_FILE 后重试。"
+        fi
+        ssl_log INFO "已获取进程锁。"
+        return 0
     fi
-    ssl_log INFO "已获取进程锁。"
+
+    # Fallback atomic directory lock when flock is unavailable (e.g. minimal Alpine).
+    local lock_dir="${SSL_LOCK_FILE}.d"
+    local holder_pid=""
+    if ! mkdir "$lock_dir" 2>/dev/null; then
+        if [[ -r "${lock_dir}/pid" ]]; then
+            holder_pid=$(cat "${lock_dir}/pid" 2>/dev/null || true)
+        fi
+        if [[ "$holder_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$holder_pid" 2>/dev/null; then
+            rm -rf "$lock_dir" 2>/dev/null || true
+            mkdir "$lock_dir" 2>/dev/null || ssl_die "已有 ssl-certbot 进程正在运行。如确认不是，请删除 $lock_dir 后重试。"
+        else
+            ssl_die "已有 ssl-certbot 进程正在运行。如确认不是，请删除 $lock_dir 后重试。"
+        fi
+    fi
+    printf '%s\n' "$$" > "${lock_dir}/pid"
+    SSL_LOCK_DIR="$lock_dir"
+    ssl_log INFO "已获取进程锁（目录锁）。"
 }
 
 ssl_release_lock() {
     if [[ -n "$SSL_LOCK_FD" ]]; then
         flock -u 9 2>/dev/null || true
         SSL_LOCK_FD=""
+    fi
+    if [[ -n "$SSL_LOCK_DIR" ]]; then
+        rm -f "${SSL_LOCK_DIR}/pid" 2>/dev/null || true
+        rmdir "$SSL_LOCK_DIR" 2>/dev/null || true
+        SSL_LOCK_DIR=""
     fi
 }
