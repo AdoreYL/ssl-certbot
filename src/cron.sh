@@ -118,24 +118,25 @@ ssl_install_cron_job() {
     # Determine the renewal script path
     local renew_script="/usr/local/lib/ssl-certbot/renew-all.sh"
 
-    # Keep three fixed slots so a failed 02:30 run can retry at 10:30 and
-    # 18:30. The renewal script decides whether the retry slots are active.
-    local cron_entries
-    cron_entries=$(cat <<EOF
-30 2 * * * ${renew_script} baseline ${SSL_CRON_MARKER}
-30 10 * * * ${renew_script} retry ${SSL_CRON_MARKER}
-30 18 * * * ${renew_script} retry ${SSL_CRON_MARKER}
-EOF
-)
+    # Scan every 2 hours using standard 5-field POSIX cron syntax (compatible
+    # with Debian/Ubuntu cron and Alpine BusyBox crond) so instances that power
+    # off irregularly still renew certificates before expiry. Failure backoff
+    # and cooldown are managed inside renew-all.sh with persisted timestamps.
+    local cron_entries="30 0,2,4,6,8,10,12,14,16,18,20,22 * * * ${renew_script} scan ${SSL_CRON_MARKER}"
 
     # Replace only ssl-certbot's managed entries, preserving unrelated jobs.
-    (
-        crontab -l 2>/dev/null | grep -vF "$SSL_CRON_MARKER" || true
+    # Read existing entries before opening `crontab -` to avoid read/write races.
+    local existing_cron
+    existing_cron="$(crontab -l 2>/dev/null | grep -vF "$SSL_CRON_MARKER" || true)"
+    {
+        if [[ -n "$existing_cron" ]]; then
+            printf '%s\n' "$existing_cron"
+        fi
         printf '%s\n' "$cron_entries"
-    ) | crontab -
+    } | crontab -
 
     # Verify
-    if [[ "$(crontab -l 2>/dev/null | grep -F "$SSL_CRON_MARKER" | grep -cF "$renew_script" || true)" -eq 3 ]]; then
+    if [[ "$(crontab -l 2>/dev/null | grep -F "$SSL_CRON_MARKER" | grep -cF "$renew_script" || true)" -eq 1 ]]; then
         ssl_log INFO "自动续期 cron 任务已配置。"
         ssl_enable_cron_boot
         return 0

@@ -140,14 +140,15 @@ test_renewal_retry_schedule_is_documented_and_persistent() {
     common=$(<"$PROJECT_ROOT/src/common.sh")
     readme=$(<"$PROJECT_ROOT/README.md")
 
-    assert_contains "$cron_script" '30 2 * * * ${renew_script} baseline ${SSL_CRON_MARKER}' "自动续期保留每天 02:30 基准任务"
-    assert_contains "$cron_script" '30 10 * * * ${renew_script} retry ${SSL_CRON_MARKER}' "自动续期配置 10:30 重试任务"
-    assert_contains "$cron_script" '30 18 * * * ${renew_script} retry ${SSL_CRON_MARKER}' "自动续期配置 18:30 重试任务"
-    assert_contains "$renew_script" 'readonly RENEW_MAX_RETRIES=6' "自动续期最多重试 6 轮"
-    assert_contains "$renew_script" 'renew_save_retry_count "$retry_count"' "自动续期持久化失败重试次数"
-    assert_contains "$renew_script" 'renew_clear_retry_state' "自动续期成功或达到上限后清除重试状态"
+    assert_contains "$cron_script" '30 0,2,4,6,8,10,12,14,16,18,20,22 * * * ${renew_script} scan ${SSL_CRON_MARKER}' "自动续期使用兼容 POSIX 的每 2 小时定时扫描任务"
+    assert_contains "$renew_script" 'readonly RENEW_MAX_RETRIES=6' "自动续期最多连续重试 6 轮"
+    assert_contains "$renew_script" 'renew_save_retry_state' "自动续期持久化失败重试次数与时间戳"
+    assert_contains "$renew_script" 'renew_clear_retry_state' "自动续期成功或冷却结束后清除重试状态"
+    assert_contains "$renew_script" '/usr/sbin:/usr/bin:/sbin:/bin' "自动续期脚本补齐 Cron 极简环境的标准 PATH"
     assert_contains "$common" 'SSL_RENEW_RETRY_STATE' "重试状态保存到持久化配置目录"
+    assert_contains "$readme" '每 2 小时扫描一次' "README 说明每 2 小时定时扫描策略"
     assert_contains "$readme" '最多连续重试 6 轮' "README 说明 6 轮重试策略"
+    assert_contains "$readme" '24 小时冷却期' "README 说明 24 小时冷却自动恢复策略"
 }
 
 test_ipv6_dns_validation_uses_local_addresses_without_ipv4_egress_lookup() {
@@ -303,8 +304,8 @@ if [[ " $* " == *" --install-cert "* ]]; then
             *) shift ;;
         esac
     done
-    printf 'fullchain\n' > "$fullchain"
-    printf 'privkey\n' > "$privkey"
+    printf 'fullchain-%s\n' "$(wc -l < "$ACME_ARGS_FILE")" > "$fullchain"
+    printf 'privkey-%s\n' "$(wc -l < "$ACME_ARGS_FILE")" > "$privkey"
 fi
 EOF
     chmod +x "$acme_home/acme.sh"
@@ -349,8 +350,8 @@ if [[ " $* " == *" --install-cert "* ]]; then
             *) shift ;;
         esac
     done
-    printf 'fullchain\n' > "$fullchain"
-    printf 'privkey\n' > "$privkey"
+    printf 'fullchain-%s\n' "$(wc -l < "$ACME_ARGS_FILE")" > "$fullchain"
+    printf 'privkey-%s\n' "$(wc -l < "$ACME_ARGS_FILE")" > "$privkey"
 fi
 EOF
     chmod +x "$acme_home/acme.sh"
@@ -1547,6 +1548,256 @@ test_readme_documents_letsencrypt_live_path_and_network_modes() {
     assert_contains "$readme" "w ssl <domain> [ipv4\\|ipv6\\|dual]" "README 说明 IPv4 IPv6 双栈命令"
 }
 
+test_renew_all_scans_at_any_time_with_backoff_and_cooldown() {
+    local case_dir="$TEST_TMP/renew-schedule"
+    mkdir -p "$case_dir"
+
+    if (
+        SSL_LIB_DIR="$PROJECT_ROOT/src"
+        SSL_CERTBOT_CONFIG_DIR="$case_dir/config"
+        SSL_RENEW_RETRY_STATE="$case_dir/config/renew-retry.state"
+        SSL_RENEW_NO_MAIN=1
+        PATH="/usr/bin:/bin"
+        source "$PROJECT_ROOT/src/renew-all.sh" retry
+        ssl_log() { :; }
+
+        # Minimal PATH must be augmented with standard sbin directories.
+        [[ ":$PATH:" == *":/usr/sbin:"* ]] || exit 1
+        [[ ":$PATH:" == *":/sbin:"* ]] || exit 1
+
+        # Without failure state, even legacy "retry" invocations scan normally.
+        renew_should_run 10000 || exit 1
+
+        # First failure enforces 4-hour backoff before retrying.
+        renew_record_failure 10000
+        [[ "$(renew_retry_count)" == "1" ]] || exit 1
+        ! renew_should_run 17200 || exit 1
+        renew_should_run 24400 || exit 1
+
+        # Reaching 6 failures enters 24-hour cooldown and auto-recovers afterwards.
+        renew_save_retry_state 6 20000
+        ! renew_should_run 63200 || exit 1
+        renew_should_run 106400 || exit 1
+        [[ ! -f "$SSL_RENEW_RETRY_STATE" ]] || exit 1
+
+        # Clock moving backwards or legacy single-integer state never deadlocks.
+        renew_save_retry_state 3 50000
+        renew_should_run 40000 || exit 1
+        printf '2\n' > "$SSL_RENEW_RETRY_STATE"
+        renew_should_run 60000 || exit 1
+    ); then
+        pass "全天任意时段自动扫描、失败 4 小时退避、6 轮后 24 小时冷却与极简 PATH 兜底正常"
+    else
+        fail "全天任意时段自动扫描、失败退避、冷却恢复与极简 PATH 兜底"
+    fi
+}
+
+test_http_renew_fails_and_restores_backup_when_skipped_or_unchanged() {
+    local case_dir="$TEST_TMP/http-renew-guard"
+    local acme_home="$case_dir/acme"
+    local cert_base="$case_dir/certs"
+    local domain="example.com"
+    local output
+
+    mkdir -p "$acme_home/$domain" "$cert_base/$domain" "$case_dir/config"
+    printf 'old-fullchain\n' > "$cert_base/$domain/fullchain.pem"
+    printf 'old-privkey\n' > "$cert_base/$domain/privkey.pem"
+
+    # Case 1: acme.sh --renew exits 2 (skipped) -> must fail and preserve old files.
+    cat > "$acme_home/acme.sh" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" --renew "* ]]; then
+    exit 2
+fi
+exit 0
+EOF
+    chmod +x "$acme_home/acme.sh"
+
+    if output=$(
+        exec 2>&1
+        SSL_ACME_HOME="$acme_home"
+        SSL_CERT_BASE="$cert_base"
+        SSL_CERTBOT_CONFIG_DIR="$case_dir/config"
+        _ssl_log_file="$case_dir/ssl-certbot.log"
+        source "$PROJECT_ROOT/src/common.sh"
+        source "$PROJECT_ROOT/src/cert.sh"
+        ! ssl_renew_cert "$domain"
+    ); then
+        assert_contains "$output" "未发生续期" "HTTP-01 续期遇到 acme.sh 返回跳过时判为失败"
+        if [[ "$(cat "$cert_base/$domain/fullchain.pem")" == "old-fullchain" && \
+              "$(cat "$cert_base/$domain/privkey.pem")" == "old-privkey" ]]; then
+            pass "HTTP-01 续期被跳过时保留原有证书和私钥"
+        else
+            fail "HTTP-01 续期被跳过时保留原有证书和私钥"
+        fi
+    else
+        fail "HTTP-01 续期遇到 acme.sh 返回跳过时判为失败"
+    fi
+
+    # Case 2: acme.sh --renew exits 0 but deployed certificate bytes are unchanged.
+    cat > "$acme_home/acme.sh" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" --install-cert "* ]]; then
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --fullchain-file) fullchain="$2"; shift 2 ;;
+            --key-file) privkey="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    printf 'old-fullchain\n' > "$fullchain"
+    printf 'old-privkey\n' > "$privkey"
+fi
+exit 0
+EOF
+    chmod +x "$acme_home/acme.sh"
+
+    if output=$(
+        exec 2>&1
+        SSL_ACME_HOME="$acme_home"
+        SSL_CERT_BASE="$cert_base"
+        SSL_CERTBOT_CONFIG_DIR="$case_dir/config"
+        _ssl_log_file="$case_dir/ssl-certbot.log"
+        source "$PROJECT_ROOT/src/common.sh"
+        source "$PROJECT_ROOT/src/cert.sh"
+        ! ssl_renew_cert "$domain"
+    ); then
+        assert_contains "$output" "未产生新证书" "HTTP-01 续期部署内容未变化时判为失败"
+    else
+        fail "HTTP-01 续期部署内容未变化时判为失败"
+    fi
+}
+
+test_expired_certificate_shows_expired_status() {
+    local case_dir="$TEST_TMP/expired-status"
+    local output status_out
+    mkdir -p "$case_dir/bin" "$case_dir/live/expired.example.com" "$case_dir/live/soon.example.com" "$case_dir/live/fresh.example.com"
+
+    printf 'CERT-EXPIRED\n' > "$case_dir/live/expired.example.com/fullchain.pem"
+    printf 'key\n' > "$case_dir/live/expired.example.com/privkey.pem"
+    printf 'CERT-SOON\n' > "$case_dir/live/soon.example.com/fullchain.pem"
+    printf 'key\n' > "$case_dir/live/soon.example.com/privkey.pem"
+    printf 'CERT-FRESH\n' > "$case_dir/live/fresh.example.com/fullchain.pem"
+    printf 'key\n' > "$case_dir/live/fresh.example.com/privkey.pem"
+
+    cat > "$case_dir/bin/openssl" <<'EOF'
+#!/usr/bin/env bash
+file="" checkend=""
+prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -in) file="$arg" ;;
+        -checkend) checkend="$arg" ;;
+    esac
+    prev="$arg"
+done
+case "$*" in
+    *-enddate*) echo "notAfter=Dec  6 11:44:28 2026 GMT"; exit 0 ;;
+    *-issuer*) echo "issuer=CN=Mock CA"; exit 0 ;;
+    *-subject*) echo "subject=CN=mock"; exit 0 ;;
+    *-serial*) echo "serial=01"; exit 0 ;;
+esac
+if [[ -n "$checkend" ]]; then
+    case "$file" in
+        *expired.example.com*) exit 1 ;;
+        *soon.example.com*)
+            [[ "$checkend" == "0" ]] && exit 0 || exit 1
+            ;;
+        *fresh.example.com*) exit 0 ;;
+    esac
+fi
+exit 0
+EOF
+    chmod +x "$case_dir/bin/openssl"
+
+    if output=$(
+        PATH="$case_dir/bin:$PATH"
+        SSL_CERT_BASE="$case_dir/live"
+        SSL_CERTBOT_CONFIG_DIR="$case_dir/config"
+        SSL_CERTBOT_NO_MAIN=1
+        source "$PROJECT_ROOT/src/ssl-certbot.sh" >/dev/null 2>&1
+        exec 2>&1
+        trap - EXIT INT TERM HUP
+        ssl_list_certs
+        echo "===SINGLE==="
+        ssl_cert_status expired.example.com
+    ); then
+        local expired_block soon_block fresh_block single_block
+        expired_block=$(printf '%s\n' "$output" | awk '/expired\.example\.com/{f=1} /fresh\.example\.com|soon\.example\.com|===SINGLE===/{if(f) exit} f{print}')
+        soon_block=$(printf '%s\n' "$output" | awk '/soon\.example\.com/{f=1} /===SINGLE===/{if(f) exit} f{print}')
+        fresh_block=$(printf '%s\n' "$output" | awk '/fresh\.example\.com/{f=1} /soon\.example\.com|===SINGLE===/{if(f) exit} f{print}')
+        single_block=$(printf '%s\n' "$output" | awk '/===SINGLE===/{f=1} f{print}')
+
+        assert_contains "$expired_block" "剩余有效期：已过期" "证书列表对已过期证书显示“已过期”"
+        assert_not_contains "$expired_block" "30 天内到期" "已过期证书不再误显示为“30 天内到期”"
+        assert_contains "$soon_block" "剩余有效期：30 天内到期" "30 天内未过期证书仍显示“30 天内到期”"
+        assert_contains "$fresh_block" "剩余有效期：有效期超过 30 天" "超过 30 天有效证书显示“有效期超过 30 天”"
+        assert_contains "$single_block" "剩余有效期：已过期" "单域名详情页对已过期证书显示“已过期”"
+    else
+        fail "已过期证书状态显示区分"
+    fi
+}
+
+test_cron_install_replaces_legacy_three_entries_with_single_scan_job() {
+    local case_dir="$TEST_TMP/cron-migrate"
+    local cron_file="$case_dir/crontab.txt"
+    mkdir -p "$case_dir/bin"
+
+    cat > "$cron_file" <<'EOF'
+0 5 * * * /usr/local/bin/unrelated-job
+30 2 * * * /usr/local/lib/ssl-certbot/renew-all.sh baseline # ssl-certbot auto-renew
+30 10 * * * /usr/local/lib/ssl-certbot/renew-all.sh retry # ssl-certbot auto-renew
+30 18 * * * /usr/local/lib/ssl-certbot/renew-all.sh retry # ssl-certbot auto-renew
+EOF
+
+    cat > "$case_dir/bin/crontab" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-l" ]]; then
+    cat "$MOCK_CRONTAB_FILE"
+elif [[ "${1:-}" == "-" ]]; then
+    cat > "$MOCK_CRONTAB_FILE"
+fi
+EOF
+    chmod +x "$case_dir/bin/crontab"
+
+    if (
+        PATH="$case_dir/bin:$PATH"
+        export MOCK_CRONTAB_FILE="$cron_file"
+        source "$PROJECT_ROOT/src/common.sh"
+        source "$PROJECT_ROOT/src/cron.sh"
+        ssl_log() { :; }
+        ssl_ensure_cron() { return 0; }
+        ssl_enable_cron_boot() { return 0; }
+        ssl_install_cron_job
+    ); then
+        local content
+        content=$(<"$cron_file")
+        assert_contains "$content" "0 5 * * * /usr/local/bin/unrelated-job" "更新 Cron 保留用户无关定时任务"
+        assert_contains "$content" "30 0,2,4,6,8,10,12,14,16,18,20,22 * * * /usr/local/lib/ssl-certbot/renew-all.sh scan # ssl-certbot auto-renew" "更新 Cron 写入每 2 小时定时扫描任务"
+        assert_not_contains "$content" "renew-all.sh baseline" "更新 Cron 移除旧版 baseline 任务"
+        assert_not_contains "$content" "renew-all.sh retry" "更新 Cron 移除旧版 retry 任务"
+    else
+        fail "更新 Cron 替换旧版三时段任务"
+    fi
+}
+
+test_installer_atomic_replace_and_self_update_exit() {
+    local installer ssl_script update_fn
+    installer=$(<"$PROJECT_ROOT/install/install.sh")
+    ssl_script=$(<"$PROJECT_ROOT/src/ssl-certbot.sh")
+    update_fn=$(printf '%s\n' "$ssl_script" | awk '
+        /^ssl_cmd_update\(\)/ { found = 1 }
+        found { print }
+        found && /^}$/ { exit }
+    ')
+
+    assert_contains "$installer" "install_atomic_file()" "安装器使用原子替换函数更新脚本"
+    assert_contains "$installer" 'mv -f "$tmp" "$dst"' "安装器通过临时文件 mv 原子替换目标脚本"
+    assert_contains "$installer" 'crontab -l 2>/dev/null | grep -qF "# ssl-certbot auto-renew"' "安装器升级时自动迁移已有续期任务"
+    assert_not_contains "$installer" 'cp -f "${SRC_DIR}/${f}" "${INSTALL_LIB_DIR}/${f}"' "安装器不再原地 cp 覆盖正在运行的库脚本"
+    assert_contains "$update_fn" "exit 0" "自更新成功后立即退出，避免继续读取旧脚本偏移"
+}
+
 test_cf_account_state_and_binding
 if bash "$PROJECT_ROOT/tests/test_certificate_menu.sh"; then
     pass '证书多选删除与合并菜单回归'
@@ -1614,6 +1865,11 @@ test_acme_email_cleanup_covers_account_and_ca_configs
 test_ssl_menu_includes_update_and_uninstall_actions
 test_readme_uses_pipe_installation_for_alpine
 test_readme_documents_letsencrypt_live_path_and_network_modes
+test_renew_all_scans_at_any_time_with_backoff_and_cooldown
+test_http_renew_fails_and_restores_backup_when_skipped_or_unchanged
+test_expired_certificate_shows_expired_status
+test_cron_install_replaces_legacy_three_entries_with_single_scan_job
+test_installer_atomic_replace_and_self_update_exit
 
 if [[ "$fail_count" -ne 0 ]]; then
     printf '%s test(s) failed; %s passed.\n' "$fail_count" "$pass_count" >&2

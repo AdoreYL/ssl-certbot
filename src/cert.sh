@@ -282,6 +282,30 @@ ssl_renew_cert() {
     mapfile -t listener_args < <(ssl_acme_listener_args "$mode")
 
     local acme_exit=0
+    local before="" after="" backup="" file failed=0 restore_failed=0
+
+    mkdir -p "$cert_dir"
+    chmod 700 "$cert_dir" 2>/dev/null || true
+    if [[ -L "$cert_dir" ]]; then
+        ssl_log ERROR "证书目录为符号链接，拒绝覆盖：$cert_dir"
+        return 1
+    fi
+
+    backup=$(mktemp -d "${cert_dir}/.deploy-backup.XXXXXXXX") || return 1
+    chmod 700 "$backup" || return 1
+    for file in fullchain.pem privkey.pem; do
+        if [[ -L "${cert_dir}/${file}" || ( -e "${cert_dir}/${file}" && ! -f "${cert_dir}/${file}" ) ]]; then
+            rm -rf "$backup"
+            ssl_log ERROR "证书文件路径不安全：${cert_dir}/${file}"
+            return 1
+        fi
+        if [[ -f "${cert_dir}/${file}" ]]; then
+            cp -p "${cert_dir}/${file}" "${backup}/${file}" || { rm -rf "$backup"; return 1; }
+        fi
+    done
+
+    before=$(ssl_certificate_digest "$fullchain")
+
     set +e
     "$SSL_ACME_HOME/acme.sh" --renew \
         -d "$domain" \
@@ -292,29 +316,79 @@ ssl_renew_cert() {
     acme_exit=$?
     set -e
 
-    if [[ "$acme_exit" -ne 0 ]] && [[ "$acme_exit" -ne 2 ]]; then
+    if [[ "$acme_exit" -eq 2 ]]; then
+        ssl_log ERROR "$domain 未发生续期（acme.sh 返回跳过），按失败处理。"
+        failed=1
+    elif [[ "$acme_exit" -ne 0 ]]; then
         ssl_log ERROR "acme.sh 续期失败，退出码：$acme_exit"
-        return 1
+        failed=1
     fi
 
     # Re-install cert
-    set +e
-    "$SSL_ACME_HOME/acme.sh" --install-cert -d "$domain" \
-        --fullchain-file "$fullchain" \
-        --key-file "$privkey" 2>&1
-    local install_exit=$?
-    set -e
+    if [[ "$failed" -eq 0 ]]; then
+        set +e
+        "$SSL_ACME_HOME/acme.sh" --install-cert -d "$domain" \
+            --fullchain-file "$fullchain" \
+            --key-file "$privkey" 2>&1
+        local install_exit=$?
+        set -e
 
-    if [[ "$install_exit" -ne 0 ]]; then
-        ssl_log ERROR "无法安装续期后的证书。"
+        if [[ "$install_exit" -ne 0 ]]; then
+            ssl_log ERROR "无法安装续期后的证书。"
+            failed=1
+        elif [[ ! -s "$fullchain" || ! -s "$privkey" ]] || \
+            ! chmod 644 "$fullchain" || ! chmod 600 "$privkey"; then
+            ssl_log ERROR "续期后的证书文件缺失或权限设置失败。"
+            failed=1
+        fi
+    fi
+
+    # Verify deployed certificate content actually changed when replacing an existing cert
+    if [[ "$failed" -eq 0 ]]; then
+        after=$(ssl_certificate_digest "$fullchain")
+        if [[ -z "$after" ]] || [[ -n "$before" && "$before" == "$after" ]]; then
+            ssl_log ERROR "$domain 未产生新证书（部署内容未变化或无法读取），按失败处理。"
+            failed=1
+        fi
+    fi
+
+    if [[ "$failed" -ne 0 ]]; then
+        for file in fullchain.pem privkey.pem; do
+            if [[ -f "${backup}/${file}" ]]; then
+                mv -f "${backup}/${file}" "${cert_dir}/${file}" || restore_failed=1
+            else
+                rm -f "${cert_dir}/${file}" || restore_failed=1
+            fi
+        done
+        if [[ "$restore_failed" -ne 0 ]]; then
+            ssl_log ERROR "续期失败且旧证书恢复失败，请保留并检查备份：$backup"
+            return 1
+        fi
+        rm -f "${backup}/fullchain.pem" "${backup}/privkey.pem"
+        rmdir "$backup" 2>/dev/null || true
         return 1
     fi
 
-    # Set permissions
-    chmod 644 "$fullchain"
-    chmod 600 "$privkey"
+    rm -f "${backup}/fullchain.pem" "${backup}/privkey.pem"
+    rmdir "$backup" 2>/dev/null || true
 
     ssl_log INFO "$domain 的证书续期成功。"
+    return 0
+}
+
+# Return 0 when the deployed certificate is already expired, 1 when it is
+# still valid, and 2 when it cannot be read.
+ssl_cert_is_expired_file() {
+    local fullchain="$1"
+
+    if ! openssl x509 -in "$fullchain" -noout >/dev/null 2>&1; then
+        return 2
+    fi
+
+    if openssl x509 -in "$fullchain" -checkend 0 -noout >/dev/null 2>&1; then
+        return 1
+    fi
+
     return 0
 }
 
@@ -462,8 +536,13 @@ ssl_list_certs() {
         local status_color="$C_GREEN"
         case "$renewal_state" in
             0)
-                days_left="30 天内到期"
-                status_color="$C_YELLOW"
+                if ssl_cert_is_expired_file "$fullchain"; then
+                    days_left="已过期"
+                    status_color="$C_RED"
+                else
+                    days_left="30 天内到期"
+                    status_color="$C_YELLOW"
+                fi
                 ;;
             1)
                 days_left="有效期超过 30 天"
@@ -519,9 +598,31 @@ ssl_cert_status() {
     issuer=$(openssl x509 -in "$fullchain" -noout -issuer 2>/dev/null | sed 's/^issuer=//' || true)
     serial=$(openssl x509 -in "$fullchain" -noout -serial 2>/dev/null | sed 's/^serial=//' || true)
     expiry=$(ssl_cert_expiry_from_file "$fullchain")
+    local status_label="未知" status_color="$C_RED" renewal_state=0
+    if ssl_cert_needs_renewal_file "$fullchain"; then
+        renewal_state=0
+    else
+        renewal_state=$?
+    fi
+    case "$renewal_state" in
+        0)
+            if ssl_cert_is_expired_file "$fullchain"; then
+                status_label="已过期"
+                status_color="$C_RED"
+            else
+                status_label="30 天内到期"
+                status_color="$C_YELLOW"
+            fi
+            ;;
+        1)
+            status_label="有效期超过 30 天"
+            status_color="$C_GREEN"
+            ;;
+    esac
     echo "  主题：${subject:-未知}"
     echo "  签发者：${issuer:-未知}"
     echo "  到期时间：${expiry:-未知}"
+    echo "  剩余有效期：${status_color}${status_label}${C_RESET}"
     ssl_print_validation_mode "$domain" '  '
     echo "  序列号：${serial:-未知}"
     echo ""

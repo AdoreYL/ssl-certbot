@@ -344,6 +344,10 @@ ssl_cmd_update() {
         ssl_log ERROR "脚本更新失败。"
         return 1
     fi
+
+    # Exit cleanly after self-update so the old process never continues reading
+    # from the replaced script file.
+    exit 0
 }
 
 # ── Command: apply ──────────────────────────────────────────────────

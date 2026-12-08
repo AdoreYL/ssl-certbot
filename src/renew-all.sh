@@ -6,8 +6,15 @@
 set -euo pipefail
 umask 077
 
+# Cron often runs with a minimal PATH (e.g. /usr/bin:/bin); append standard
+# system directories while keeping any caller-provided PATH entries first.
+export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LIB_DIR="/usr/local/lib/ssl-certbot"
+LIB_DIR="${SSL_LIB_DIR:-/usr/local/lib/ssl-certbot}"
+if [[ ! -d "$LIB_DIR" ]]; then
+    LIB_DIR="$SCRIPT_DIR"
+fi
 
 # Source all modules
 # shellcheck source=common.sh
@@ -18,48 +25,101 @@ source "${LIB_DIR}/port_service.sh"
 # shellcheck source=cert.sh
 source "${LIB_DIR}/cert.sh"
 
-readonly RENEW_MODE="${1:-baseline}"
+# Accept legacy "baseline"/"retry" arguments as well as "scan"; every scheduled
+# slot scans managed certificates so servers that shut down irregularly never
+# depend on being powered on at a single fixed hour.
+readonly RENEW_MODE="${1:-scan}"
 readonly RENEW_MAX_RETRIES=6
+readonly RENEW_RETRY_INTERVAL_SECONDS="${SSL_RENEW_RETRY_INTERVAL_SECONDS:-14400}"
+readonly RENEW_COOLDOWN_SECONDS="${SSL_RENEW_COOLDOWN_SECONDS:-86400}"
 
-renew_retry_count() {
-    if [[ -f "$SSL_RENEW_RETRY_STATE" ]]; then
-        local count
-        count="$(cat "$SSL_RENEW_RETRY_STATE" 2>/dev/null || true)"
-        if [[ "$count" =~ ^[0-9]+$ ]]; then
-            printf '%s\n' "$count"
-            return 0
-        fi
-    fi
-    printf '0\n'
+renew_now_epoch() {
+    date '+%s'
 }
 
-renew_save_retry_count() {
+# Read persisted failure state as "<count> <last_failure_epoch>".
+# Backwards-compatible with legacy single-integer state files.
+renew_read_retry_state() {
+    local raw="" count="0" last_ts="0"
+    if [[ -f "$SSL_RENEW_RETRY_STATE" ]]; then
+        read -r raw last_ts _ < "$SSL_RENEW_RETRY_STATE" 2>/dev/null || true
+        if [[ "$raw" =~ ^[0-9]+$ ]]; then
+            count="$raw"
+        fi
+        if [[ ! "${last_ts:-}" =~ ^[0-9]+$ ]]; then
+            last_ts="0"
+        fi
+    fi
+    printf '%s %s\n' "$count" "$last_ts"
+}
+
+renew_retry_count() {
+    local count last_ts
+    read -r count last_ts <<< "$(renew_read_retry_state)"
+    printf '%s\n' "$count"
+}
+
+renew_save_retry_state() {
+    local count="$1"
+    local ts="${2:-$(renew_now_epoch)}"
     mkdir -p "$(dirname "$SSL_RENEW_RETRY_STATE")"
-    printf '%s\n' "$1" > "$SSL_RENEW_RETRY_STATE"
+    printf '%s %s\n' "$count" "$ts" > "$SSL_RENEW_RETRY_STATE"
 }
 
 renew_clear_retry_state() {
     rm -f "$SSL_RENEW_RETRY_STATE"
 }
 
-renew_retry_state_exists() {
-    [[ -f "$SSL_RENEW_RETRY_STATE" ]]
+renew_should_run() {
+    local now="${1:-$(renew_now_epoch)}"
+    local retry_count last_ts elapsed
+    read -r retry_count last_ts <<< "$(renew_read_retry_state)"
+
+    # Normal periodic scan when there is no active failure state.
+    if [[ "$retry_count" -eq 0 ]]; then
+        return 0
+    fi
+
+    # Legacy state without timestamp or clock moved backwards: allow running.
+    if [[ "$last_ts" -eq 0 ]] || [[ "$now" -lt "$last_ts" ]]; then
+        return 0
+    fi
+
+    elapsed=$((now - last_ts))
+
+    if [[ "$retry_count" -ge "$RENEW_MAX_RETRIES" ]]; then
+        if [[ "$elapsed" -lt "$RENEW_COOLDOWN_SECONDS" ]]; then
+            local remain_hours=$(( (RENEW_COOLDOWN_SECONDS - elapsed + 3599) / 3600 ))
+            ssl_log INFO "已连续失败 ${retry_count} 轮，处于 24 小时冷却期（剩余约 ${remain_hours} 小时），本次跳过。"
+            return 1
+        fi
+        ssl_log INFO "失败冷却期已满，重置重试计数并恢复自动续期扫描。"
+        renew_clear_retry_state
+        return 0
+    fi
+
+    if [[ "$elapsed" -lt "$RENEW_RETRY_INTERVAL_SECONDS" ]]; then
+        local remain_mins=$(( (RENEW_RETRY_INTERVAL_SECONDS - elapsed + 59) / 60 ))
+        ssl_log INFO "距上次续期失败不足重试间隔（剩余约 ${remain_mins} 分钟），本次跳过。"
+        return 1
+    fi
+
+    return 0
 }
 
-renew_should_run() {
+renew_record_failure() {
+    local now="${1:-$(renew_now_epoch)}"
     local retry_count
     retry_count="$(renew_retry_count)"
+    retry_count=$((retry_count + 1))
 
-    if [[ "$RENEW_MODE" == "baseline" && ! -f "$SSL_RENEW_RETRY_STATE" ]]; then
-        return 0
+    if [[ "$retry_count" -ge "$RENEW_MAX_RETRIES" ]]; then
+        renew_save_retry_state "$RENEW_MAX_RETRIES" "$now"
+        ssl_log ERROR "已完成 ${RENEW_MAX_RETRIES} 轮重试，将进入 24 小时冷却期，冷却结束后自动恢复扫描。"
+    else
+        renew_save_retry_state "$retry_count" "$now"
+        ssl_log WARN "自动续期失败（第 ${retry_count}/${RENEW_MAX_RETRIES} 轮），将在至少 4 小时后的下一次扫描中重试。"
     fi
-    # All three slots are eight hours apart, including the next day's 02:30
-    # slot. Once a failure exists, every slot participates in the retry loop.
-    if [[ -f "$SSL_RENEW_RETRY_STATE" && "$retry_count" -lt "$RENEW_MAX_RETRIES" ]]; then
-        return 0
-    fi
-    ssl_log INFO "当前续期时段无需执行，跳过。"
-    return 1
 }
 
 # ── Trap for cleanup ───────────────────────────────────────────────
@@ -68,12 +128,12 @@ _renew_cleanup() {
     ssl_restore_services
     ssl_release_lock
 }
-trap _renew_cleanup EXIT INT TERM HUP
 
 # ── Main ────────────────────────────────────────────────────────────
 main() {
+    trap _renew_cleanup EXIT INT TERM HUP
     ssl_init_log
-    ssl_log INFO "=== 自动续期开始 ==="
+    ssl_log INFO "=== 自动续期扫描开始（模式：${RENEW_MODE}）==="
     ssl_detect_os
 
     # Acquire lock
@@ -85,24 +145,15 @@ main() {
 
     if ssl_renew_managed_certificates; then
         renew_clear_retry_state
-        ssl_log INFO "=== 自动续期成功结束 ==="
+        ssl_log INFO "=== 自动续期扫描成功结束 ==="
         exit 0
     fi
 
-    local retry_count
-    retry_count="$(renew_retry_count)"
-    if renew_retry_state_exists; then
-        retry_count=$((retry_count + 1))
-    fi
-    if [[ "$retry_count" -ge "$RENEW_MAX_RETRIES" ]]; then
-        renew_clear_retry_state
-        ssl_log ERROR "已完成 ${RENEW_MAX_RETRIES} 轮 8 小时重试，下一次恢复为每天 02:30 执行。"
-    else
-        renew_save_retry_count "$retry_count"
-        ssl_log WARN "自动续期失败，将在下一个 8 小时续期时段再次尝试（已完成第 ${retry_count} 轮）。"
-    fi
-    ssl_log ERROR "=== 自动续期结束，存在失败项 ==="
+    renew_record_failure
+    ssl_log ERROR "=== 自动续期扫描结束，存在失败项 ==="
     exit 1
 }
 
-main "$@"
+if [[ "${SSL_RENEW_NO_MAIN:-0}" != "1" ]]; then
+    main "$@"
+fi

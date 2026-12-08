@@ -101,16 +101,28 @@ if ! command -v flock >/dev/null 2>&1; then
 fi
 
 # ── Install library files ──────────────────────────────────────────
+# Replace target files via temp file + atomic mv so an actively running shell
+# process (e.g. `w ssl update`) keeps reading its original inode safely.
+install_atomic_file() {
+    local src="$1"
+    local dst="$2"
+    local mode="${3:-755}"
+    local tmp
+
+    tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+    cp "$src" "$tmp"
+    chmod "$mode" "$tmp"
+    mv -f "$tmp" "$dst"
+}
+
 info "正在将 ssl-certbot 安装到 ${INSTALL_LIB_DIR}..."
 mkdir -p "$INSTALL_LIB_DIR"
 
 for f in common.sh cloudflare.sh port_service.sh cert.sh cron.sh ssl-certbot.sh renew-all.sh; do
-    cp -f "${SRC_DIR}/${f}" "${INSTALL_LIB_DIR}/${f}"
-    chmod 755 "${INSTALL_LIB_DIR}/${f}"
+    install_atomic_file "${SRC_DIR}/${f}" "${INSTALL_LIB_DIR}/${f}" 755
 done
 
-cp -f "${SCRIPT_DIR}/uninstall.sh" "${INSTALL_LIB_DIR}/uninstall.sh"
-chmod 755 "${INSTALL_LIB_DIR}/uninstall.sh"
+install_atomic_file "${SCRIPT_DIR}/uninstall.sh" "${INSTALL_LIB_DIR}/uninstall.sh" 755
 
 # ── Install w command ──────────────────────────────────────────────
 install_w_command() {
@@ -144,13 +156,16 @@ install_w_command() {
         fi
     fi
 
-    # Write w entry script with project tag embedded
-    cp -f "${SRC_DIR}/w-entry.sh" "$INSTALL_COMMAND_BIN"
+    # Write w entry script with project tag embedded, then move atomically
+    local tmp_bin
+    tmp_bin="$(mktemp "${INSTALL_COMMAND_BIN}.tmp.XXXXXX")"
+    cp "${SRC_DIR}/w-entry.sh" "$tmp_bin"
     # Inject project tag as a comment for ownership detection
-    sed -i "2a\\# $PROJECT_TAG" "$INSTALL_COMMAND_BIN" 2>/dev/null || \
+    sed -i "2a\\# $PROJECT_TAG" "$tmp_bin" 2>/dev/null || \
         sed -i '' "2a\\
-# $PROJECT_TAG" "$INSTALL_COMMAND_BIN" 2>/dev/null || true
-    chmod 755 "$INSTALL_COMMAND_BIN"
+# $PROJECT_TAG" "$tmp_bin" 2>/dev/null || true
+    chmod 755 "$tmp_bin"
+    mv -f "$tmp_bin" "$INSTALL_COMMAND_BIN"
     info "已安装：$INSTALL_COMMAND_BIN"
 }
 
@@ -196,6 +211,23 @@ fi
 
 if [[ "$verify_ok" -eq 0 ]]; then
     die "安装验证失败，请检查上方错误。"
+fi
+
+# ── Refresh existing auto-renewal cron schedule on upgrade ─────────
+if command -v crontab >/dev/null 2>&1 && \
+   crontab -l 2>/dev/null | grep -qF "# ssl-certbot auto-renew"; then
+    info "检测到已配置的自动续期任务，正在更新为最新定时扫描规则..."
+    if (
+        source "${INSTALL_LIB_DIR}/common.sh"
+        source "${INSTALL_LIB_DIR}/cron.sh"
+        ssl_init_log
+        ssl_detect_os
+        ssl_install_cron_job
+    ); then
+        info "自动续期任务已更新。"
+    else
+        warn "未能自动刷新 cron 任务，请稍后运行 w ssl status 检查 crontab。"
+    fi
 fi
 
 # ── Summary ─────────────────────────────────────────────────────────
