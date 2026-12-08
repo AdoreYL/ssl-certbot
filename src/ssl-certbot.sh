@@ -35,57 +35,162 @@ _ssl_cleanup() {
 }
 trap _ssl_cleanup EXIT INT TERM HUP
 
+# ── Interactive status view with quick renew ────────────────────────
+ssl_menu_status_and_quick_renew() {
+    ssl_cert_status || ssl_log ERROR "无法完整读取证书与续期状态。"
+
+    [[ -d "$SSL_CERT_BASE" ]] || return 0
+
+    local dir domain fullchain label
+    local -a renewable=() labels=() selected=() indices=()
+    local -A seen=()
+
+    for dir in "$SSL_CERT_BASE"/*/; do
+        [[ -d "$dir" && ! -L "${dir%/}" ]] || continue
+        fullchain="${dir}fullchain.pem"
+        [[ -f "$fullchain" ]] || continue
+        # Skip unreadable or empty files so corrupted certs do not block quick renew.
+        openssl x509 -in "$fullchain" -noout >/dev/null 2>&1 || continue
+        if ssl_cert_needs_renewal_file "$fullchain" 2>/dev/null; then
+            domain=$(ssl_slug_to_domain "$(basename "$dir")")
+            ssl_validate_dns_domain "$domain" >/dev/null 2>&1 || continue
+            if ssl_cert_is_expired_file "$fullchain"; then
+                label="${C_RED}已过期${C_RESET}"
+            else
+                label="${C_YELLOW}30 天内到期${C_RESET}"
+            fi
+            renewable+=("$domain")
+            labels+=("$label")
+        fi
+    done
+
+    local count=${#renewable[@]}
+    [[ "$count" -gt 0 ]] || return 0
+
+    echo "${C_BOLD}可立即续期的证书（已过期或 30 天内到期）${C_RESET}"
+    echo "────────────────────────────────────────"
+    local i
+    for ((i = 0; i < count; i++)); do
+        printf '  %d. %s（%s）\n' "$((i + 1))" "${renewable[i]}" "${labels[i]}"
+    done
+    echo ""
+
+    local selection="" item index
+    read -rp "  输入编号立即续期（空格分隔如 1 2），all 续期全部，0 或直接回车返回主菜单：" selection || return 0
+    if [[ -z "$selection" || "$selection" == "0" ]]; then
+        return 0
+    fi
+
+    if [[ "$selection" == "all" ]]; then
+        ssl_cmd_renew || ssl_log WARN "部分或全部证书续期失败，请查看上方日志。"
+        ssl_release_lock
+        return 0
+    fi
+
+    read -ra indices <<< "$selection"
+    for item in "${indices[@]}"; do
+        if [[ ! "$item" =~ ^[1-9][0-9]*$ || ${#item} -gt ${#count} ]]; then
+            ssl_log ERROR "无效的证书编号：$item。已取消本次快捷续期。"
+            return 0
+        fi
+        index=$((10#$item))
+        if (( index > count )); then
+            ssl_log ERROR "证书编号超出范围：$item。已取消本次快捷续期。"
+            return 0
+        fi
+        [[ -z "${seen[$index]:-}" ]] || continue
+        seen[$index]=1
+        selected+=("${renewable[index-1]}")
+    done
+
+    [[ ${#selected[@]} -gt 0 ]] || return 0
+
+    local ok=0 failed=0
+    for domain in "${selected[@]}"; do
+        if ssl_cmd_renew "$domain"; then
+            ok=$((ok + 1))
+        else
+            failed=$((failed + 1))
+            ssl_log ERROR "续期失败：$domain"
+        fi
+        ssl_release_lock
+    done
+    ssl_log INFO "快捷续期汇总：成功=$ok，失败=$failed"
+    return 0
+}
+
 # ── Interactive menu ────────────────────────────────────────────────
 ssl_interactive_menu() {
     local choice domain
     while true; do
-    echo ""
-    echo "${C_BOLD}${C_CYAN}SSL 证书管理${C_RESET}"
-    echo "────────────────────────────────────────"
-    echo ""
-    echo "  1. 申请或续期证书"
-    echo "  2. 查看证书与续期状态"
-    echo "  3. 查看运行日志"
-    echo "  4. 查看帮助"
-    echo "  5. 删除证书（支持多选）"
-    echo "  6. 更新脚本"
-    echo "  7. 卸载 ssl-certbot"
-    echo "  8. Cloudflare 账号管理"
-    echo "  0. 退出"
-    echo ""
-    read -rp "  请选择 [0-8]: " choice || return 0
+        echo ""
+        echo "${C_BOLD}${C_CYAN}SSL 证书管理${C_RESET}"
+        echo "────────────────────────────────────────"
+        echo ""
+        echo "  1. 申请或续期证书"
+        echo "  2. 查看证书与续期状态"
+        echo "  3. 查看运行日志"
+        echo "  4. 查看帮助"
+        echo "  5. 删除证书（支持多选）"
+        echo "  6. 更新脚本"
+        echo "  7. 卸载 ssl-certbot"
+        echo "  8. Cloudflare 账号管理"
+        echo "  0. 退出"
+        echo ""
+        read -rp "  请选择 [0-8]: " choice || return 0
 
-    case "$choice" in
-        1)
-            echo ""
-            echo "${C_BOLD}重要提示：${C_RESET}"
-            echo "  - HTTP-01 需要域名 DNS 记录与所选网络模式的本机地址匹配，且公网 TCP 80 可访问"
-            echo "  - Cloudflare DNS-01 不需要开放 80 端口，也不暂停任何服务，可用于未备案主机和通配符域名"
-            echo "  - IPv4 校验 A 记录，IPv6 校验 AAAA 记录，双栈模式两者都校验"
-            echo "  - 通配符证书（*.example.com）只能使用 Cloudflare DNS-01"
-            echo "  - 工具只会暂停实际占用 80 端口、且能够确认管理方式的服务（不触碰仅占 443 端口的服务）"
-            echo "  - 无法确认来源的进程不会被强制停止"
-            echo "  - 证书申请完成后，工具会恢复本次暂停的服务"
-            echo "  - 工具只申请、续期和保存证书，不自动重载 Nginx、Caddy、x-ui 或 3x-ui"
-            echo ""
-            read -rp "  请输入域名（例如 example.com）：" domain
-            if [[ -z "$domain" ]]; then
-                ssl_log ERROR "未输入域名。"
-                return 1
-            fi
-            ssl_cmd_apply "$domain"
-            ;;
-        2) ssl_cert_status || ssl_log ERROR "无法完整读取证书与续期状态。"; continue ;;
-        3) ssl_cmd_logs || ssl_log ERROR "无法读取日志。"; continue ;;
-        4) ssl_cmd_help; continue ;;
-        5) ssl_cmd_remove ;;
-        6) ssl_cmd_update ;;
-        7) ssl_cmd_uninstall ;;
-        8) ssl_cf_menu ;;
-        0) return 0 ;;
-        *) ssl_log ERROR "无效的选项。"; continue ;;
-    esac
-    return
+        case "$choice" in
+            1)
+                echo ""
+                echo "${C_BOLD}重要提示：${C_RESET}"
+                echo "  - HTTP-01 需要域名 DNS 记录与所选网络模式的本机地址匹配，且公网 TCP 80 可访问"
+                echo "  - Cloudflare DNS-01 不需要开放 80 端口，也不暂停任何服务，可用于未备案主机和通配符域名"
+                echo "  - IPv4 校验 A 记录，IPv6 校验 AAAA 记录，双栈模式两者都校验"
+                echo "  - 通配符证书（*.example.com）只能使用 Cloudflare DNS-01"
+                echo "  - 工具只会暂停实际占用 80 端口、且能够确认管理方式的服务（不触碰仅占 443 端口的服务）"
+                echo "  - 无法确认来源的进程不会被强制停止"
+                echo "  - 证书申请完成后，工具会恢复本次暂停的服务"
+                echo "  - 工具只申请、续期和保存证书，不自动重载 Nginx、Caddy、x-ui 或 3x-ui"
+                echo ""
+                read -rp "  请输入域名（例如 example.com，直接回车返回主菜单）：" domain || return 0
+                if [[ -z "$domain" ]]; then
+                    ssl_log INFO "已返回主菜单。"
+                else
+                    ssl_cmd_apply "$domain" || true
+                    ssl_release_lock
+                fi
+                ;;
+            2)
+                ssl_menu_status_and_quick_renew || true
+                ssl_release_lock
+                ;;
+            3)
+                ssl_cmd_logs || ssl_log ERROR "无法读取日志。"
+                ;;
+            4)
+                ssl_cmd_help
+                ;;
+            5)
+                ssl_cmd_remove || true
+                ssl_release_lock
+                ;;
+            6)
+                ssl_cmd_update || true
+                ;;
+            7)
+                ssl_cmd_uninstall || true
+                ;;
+            8)
+                ssl_cf_menu || true
+                ssl_release_lock
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                ssl_log ERROR "无效的选项。"
+                ;;
+        esac
     done
 }
 
@@ -217,6 +322,7 @@ ssl_cf_cmd_rebind() {
 }
 
 ssl_cf_menu() {
+    local choice
     while true; do
         echo ""
         echo "${C_BOLD}${C_CYAN}Cloudflare 账号管理${C_RESET}"
@@ -230,14 +336,14 @@ ssl_cf_menu() {
         echo "  6. 改绑域名到指定账号"
         echo "  0. 返回上级菜单"
         echo ""
-        read -rp "  请选择 [0-6]: " choice
+        read -rp "  请选择 [0-6]: " choice || return 0
         case "$choice" in
-            1) ssl_cf_cmd_add ;;
-            2) ssl_cf_cmd_list ;;
-            3) ssl_cf_cmd_test ;;
-            4) ssl_cf_cmd_update ;;
-            5) ssl_cf_cmd_remove ;;
-            6) ssl_cf_cmd_rebind ;;
+            1) ssl_cf_cmd_add || true ;;
+            2) ssl_cf_cmd_list || true ;;
+            3) ssl_cf_cmd_test || true ;;
+            4) ssl_cf_cmd_update || true ;;
+            5) ssl_cf_cmd_remove || true ;;
+            6) ssl_cf_cmd_rebind || true; ssl_release_lock ;;
             0) return 0 ;;
             *) ssl_log ERROR "无效的选项。" ;;
         esac

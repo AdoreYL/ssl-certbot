@@ -68,3 +68,102 @@ if (
 else
     echo 'FAIL: filesystem deletion failure reported success or removed metadata'; exit 1
 fi
+
+# Menu loop & lock release across apply/remove/cf-menu
+(
+    release_count=0
+    ssl_release_lock() { release_count=$((release_count + 1)); }
+    ssl_cmd_apply() { return 1; }
+    ssl_cmd_remove() { return 0; }
+    ssl_cf_cmd_rebind() { return 1; }
+    loop_out=$(ssl_interactive_menu <<< $'1\n\n1\nfail.example.com\n5\n8\n6\n0\n0')
+    check test "$(printf '%s' "$loop_out" | grep -c 'SSL 证书管理')" = 5
+    check grep -q 'Cloudflare 账号管理' <<< "$loop_out"
+    # Note: command substitution runs in a subshell, verify release via marker file below
+) || exit 1
+
+release_log="$TEST_TMP/releases"
+(
+    ssl_release_lock() { echo released >> "$release_log"; }
+    ssl_cmd_apply() { return 1; }
+    ssl_cmd_remove() { return 0; }
+    ssl_cf_cmd_rebind() { return 1; }
+    ssl_interactive_menu <<< $'1\n\n1\nfail.example.com\n5\n8\n6\n0\n0' > /dev/null
+)
+check test "$(wc -l < "$release_log" | tr -d ' ')" -ge 4
+echo 'PASS: main menu returns after apply, remove, and cf-menu and releases locks'
+
+# Status view quick-renew tests (expired, within 30d, and >30d valid)
+quick_root="$TEST_TMP/quick-renew"
+rm -rf "$SSL_CERT_BASE"/*
+mkdir -p "$quick_root/bin" "$SSL_CERT_BASE/expired.example.com" "$SSL_CERT_BASE/soon.example.com" "$SSL_CERT_BASE/fresh.example.com"
+for d in expired.example.com soon.example.com fresh.example.com; do
+    printf 'cert-%s\n' "$d" > "$SSL_CERT_BASE/$d/fullchain.pem"
+    printf 'key-%s\n' "$d" > "$SSL_CERT_BASE/$d/privkey.pem"
+done
+cat > "$quick_root/bin/openssl" <<'EOF'
+#!/usr/bin/env bash
+file="" checkend="" prev=""
+for arg in "$@"; do
+    case "$prev" in
+        -in) file="$arg" ;;
+        -checkend) checkend="$arg" ;;
+    esac
+    prev="$arg"
+done
+if [[ -n "$checkend" ]]; then
+    case "$file" in
+        *expired.example.com*) exit 1 ;;
+        *soon.example.com*)
+            [[ "$checkend" == "0" ]] && exit 0 || exit 1
+            ;;
+        *fresh.example.com*) exit 0 ;;
+    esac
+fi
+exit 0
+EOF
+chmod +x "$quick_root/bin/openssl"
+
+renew_calls="$TEST_TMP/quick-renew-calls"
+(
+    PATH="$quick_root/bin:$PATH"
+    : > "$renew_calls"
+    ssl_cert_status() { echo STATUS_SHOWN; }
+    ssl_release_lock() { echo released >> "$renew_calls"; }
+    ssl_cmd_renew() {
+        if [[ -z "${1:-}" ]]; then
+            echo "RENEW_ALL" >> "$renew_calls"
+        else
+            echo "RENEW:$1" >> "$renew_calls"
+        fi
+    }
+
+    # Verify list excludes fresh.example.com, and choosing '1' renews first item only
+    out1=$(ssl_interactive_menu <<< $'2\n1\n0')
+    check grep -q 'expired.example.com' <<< "$out1"
+    check grep -q 'soon.example.com' <<< "$out1"
+    if grep -q 'fresh.example.com' <<< "$out1"; then
+        echo 'FAIL: fresh certificate appeared in quick-renew list'; exit 1
+    fi
+    check test "$(printf '%s' "$out1" | grep -c 'SSL 证书管理')" = 2
+    check grep -q 'RENEW:expired.example.com' "$renew_calls"
+    if grep -q 'RENEW:soon.example.com' "$renew_calls"; then
+        echo 'FAIL: unselected certificate was renewed'; exit 1
+    fi
+
+    # Verify 'all' invokes batch renew and returns to main menu
+    : > "$renew_calls"
+    out_all=$(ssl_interactive_menu <<< $'2\nall\n0')
+    check test "$(printf '%s' "$out_all" | grep -c 'SSL 证书管理')" = 2
+    check grep -q 'RENEW_ALL' "$renew_calls"
+    check grep -q 'released' "$renew_calls"
+
+    # Verify '0', empty input, and invalid index trigger zero renewals
+    : > "$renew_calls"
+    out_cancel=$(ssl_interactive_menu <<< $'2\n0\n2\n\n2\n99\n0')
+    check test "$(printf '%s' "$out_cancel" | grep -c 'SSL 证书管理')" = 4
+    if grep -q 'RENEW' "$renew_calls"; then
+        echo 'FAIL: cancellation or invalid selection triggered renewal'; exit 1
+    fi
+) || exit 1
+echo 'PASS: status quick-renew filters renewable certs, supports index/all/cancel, and returns to menu'
